@@ -1,5 +1,5 @@
 - stdin/blocking input without spinning -- partial
-- invokedynamic + modern string concat 
+- invokedynamic beyond string concat (method handles, lambdas)
 - multiple threads/basic scheduler?
 - initPhase2
 - initPhase3

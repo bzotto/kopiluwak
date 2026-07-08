@@ -21,9 +21,7 @@ If you want to run your own code, you'll need to first compile it with your `jav
 
 ## What doesn't it do?
 Uh, frankly, quite a lot.
-- `invokedynamic` and the method handle stuff that was new in SE7, because it's a super complicated meta-JVM within the JVM and I can barely understand the spec so I haven't done this yet. This omission won't block JDK startup or simply written main code, but a bunch of stuff in current javac, like string concat with the `+` operator will emit dynamic call site stuff, and that won't work. 
-- No "wide" instructions.
-- I don't think there are many other nontrivial unimplemented opcodes. A bunch of the conversion (`x2y` opcodes) are probably still missing.  
+- General `invokedynamic`/method handle support (the meta-JVM within the JVM that was new in SE7). The one ubiquitous case *is* supported: string concatenation with the `+` operator, whose `StringConcatFactory` call sites get linked to a little synthesized `StringBuilder`-based method, which is more or less what the real factory's bytecode strategy would do anyway. Other dynamic call sites (lambdas, etc.) will raise `BootstrapMethodError`.
 - Multiple threads. Some rough sketching is in there in anticipation of attempting it.
 - I/O stuff is very rudimentary; the standard streams have a rough implementation for basic console I/O, but nothing else is supported.
 - Native method implementations (see `native.js`) are as basic as I could get away with for execution to progress. Unforntunately the JDK is absolutely riddled with native method stubs that expect the VM to have an implmentation handy. These are not part of any "spec" despite having precise semantics which are often not detailed anywhere. Your mileage may vary.
@@ -35,7 +33,7 @@ Uh, frankly, quite a lot.
 - Random flat files without clear inclusion hierarchy and tons stuff in the global namespace that doesn't need to be, and inconsistent naming and namespacing. Work in progress.
 - It's super inconsistent in internal abstractions and enforcement thereof, and inconsistent syntax/style, and all sorts of other software design flaws. It's been evolving over time, so maybe there's some end state where it gets tied up nicely and I'm happy with it.
 - Not all attributes in the class files are looked at or understood yet, though the parse shouldn't fail.
-- Probably you might want to use this from inside a Node environment but I don't know anything about that so it won't.
+- Node is supported for headless testing: `test/run.js` boots the VM and runs a directory of compiled classes, and `test/runtests.sh` compiles and diffs a small suite of test programs against a real JVM (requires node and a JDK on the path). The interactive HTML page remains the primary way to poke at it.
 - I keep a `TODO` file in this repo for some non-comprehensive notes to self.
 
 ## What can I use this for?
