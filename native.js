@@ -6,6 +6,19 @@
 
 var KLNativeImpls = {};
 
+// Object identity hash codes are lazily assigned from a simple counter, which satisfies the
+// contract (stable per object, best-effort distinct across objects).
+let KLNextIdentityHashCode = 1;
+function KLIdentityHashCodeForObject(jobj) {
+	if (!jobj || jobj.isa.isNull()) {
+		return 0;
+	}
+	if (jobj.klIdentityHashCode == undefined) {
+		jobj.klIdentityHashCode = KLNextIdentityHashCode++;
+	}
+	return jobj.klIdentityHashCode;
+}
+
 KLNativeImpls["java.lang.Class"] = {
 	"registerNatives#()V": function() {	},
 	"desiredAssertionStatus0#(Ljava.lang.Class;)Z": function() { 
@@ -53,6 +66,36 @@ KLNativeImpls["java.lang.Class"] = {
 		let klclass = ResolveClass("[Ljava.lang.reflect.Constructor;");
 		let jarray = new JArray(klclass, 0);
 		return jarray;
+	},
+	"getDeclaredFields0#(Z)[Ljava.lang.reflect.Field;": function(thread, classObj, publicOnlyObj) {
+		let arrayClass = ResolveClass("[Ljava.lang.reflect.Field;");
+		let klclass = classObj.meta.classClass;
+		if (!klclass) {
+			// Primitive and other synthetic classes have no declared fields.
+			return new JArray(arrayClass, 0);
+		}
+		let fieldClass = ResolveClass("java.lang.reflect.Field");
+		let fieldObjs = [];
+		let fieldNames = Object.keys(klclass.fields);
+		for (let i = 0; i < fieldNames.length; i++) {
+			let name = fieldNames[i];
+			let field = klclass.fields[name];
+			if (publicOnlyObj.val != 0 && !AccessFlagIsSet(field.access, ACC_PUBLIC)) {
+				continue;
+			}
+			let fieldObj = fieldClass.createInstance();
+			let fieldVals = fieldObj.fieldValsByClass["java.lang.reflect.Field"];
+			fieldVals["clazz"] = classObj;
+			fieldVals["slot"] = new JInt(i);
+			fieldVals["name"] = JavaLangStringObjForJSString(name);
+			fieldVals["type"] = JavaLangClassObjForJType(field.type);
+			fieldVals["modifiers"] = new JInt(field.access);
+			fieldObj.state = JOBJ_STATE_INITIALIZED;
+			fieldObjs.push(fieldObj);
+		}
+		let jarray = new JArray(arrayClass, fieldObjs.length);
+		jarray.elements = fieldObjs;
+		return jarray;
 	}
 };
 
@@ -60,8 +103,8 @@ KLNativeImpls["java.lang.Object"] = {
 	"getClass#()Ljava.lang.Class;": function(thread, jobj) {
 		return JavaLangClassObjForClass(jobj.class);
 	},
-	"hashCode#()I": function() {
-		return new JInt(1);
+	"hashCode#()I": function(thread, jobj) {
+		return new JInt(KLIdentityHashCodeForObject(jobj));
 	},
 	"notifyAll#()V": function() {
 		// nothing, since we only support one thread.
@@ -168,8 +211,8 @@ KLNativeImpls["java.lang.System"] = {
 		let mappedName = JavaLangStringObjForJSString("KL->" + libname);
 		return mappedName;
 	},
-	"identityHashCode#(Ljava.lang.Object;)I": function() {
-		return new JInt(1);
+	"identityHashCode#(Ljava.lang.Object;)I": function(thread, jobj) {
+		return new JInt(KLIdentityHashCodeForObject(jobj));
 	}
 };
 
@@ -315,6 +358,18 @@ KLNativeImpls["jdk.internal.misc.Unsafe"] = {
 	},
 	"arrayIndexScale0#(Ljava.lang.Class;)I": function() {
 		return new JInt(1);
+	},
+	"objectFieldOffset0#(Ljava.lang.reflect.Field;)J": function(thread, unsafeObj, fieldObj) {
+		let fieldVals = fieldObj.fieldValsByClass["java.lang.reflect.Field"];
+		let klclass = fieldVals["clazz"].meta.classClass;
+		let fieldName = JSStringFromJavaLangStringObj(fieldVals["name"]);
+		let unsafeOffset = klclass.unsafeOffsetForInstanceField(fieldName);
+		if (unsafeOffset < 0) {
+			thread.throwException("java.lang.InternalError", "Unsafe.objectFieldOffset0: Invalid field " +
+				fieldName + " for instances of class " + klclass.name);
+			return;
+		}
+		return new JLong(KLInt64FromNumber(unsafeOffset));
 	},
 	"objectFieldOffset1#(Ljava.lang.Class;Ljava.lang.String;)J": function(thread, unsafeObj, classObj, nameObj) {
 		let klclass = classObj.meta.classClass;
@@ -477,6 +532,46 @@ KLNativeImpls["java.lang.Double"] = {
 		let d = fromIEEE754Double(bytes);
 		return new JDouble(d);
 	}	
+};
+
+// The trancendental etc. methods on StrictMath are natives which the JDK's own fdlibm
+// translation does not cover (unlike, say, pow and exp which are pure Java in this JDK).
+// The host Math functions are not guaranteed bit-identical to fdlibm in every last case,
+// but they are the correctly rounded results in practice on major engines.
+KLNativeImpls["java.lang.StrictMath"] = {
+	"sin#(D)D": function(thread, d) { return new JDouble(Math.sin(d.val)); },
+	"cos#(D)D": function(thread, d) { return new JDouble(Math.cos(d.val)); },
+	"tan#(D)D": function(thread, d) { return new JDouble(Math.tan(d.val)); },
+	"asin#(D)D": function(thread, d) { return new JDouble(Math.asin(d.val)); },
+	"acos#(D)D": function(thread, d) { return new JDouble(Math.acos(d.val)); },
+	"atan#(D)D": function(thread, d) { return new JDouble(Math.atan(d.val)); },
+	"log#(D)D": function(thread, d) { return new JDouble(Math.log(d.val)); },
+	"log10#(D)D": function(thread, d) { return new JDouble(Math.log10(d.val)); },
+	"sqrt#(D)D": function(thread, d) { return new JDouble(Math.sqrt(d.val)); },
+	"IEEEremainder#(DD)D": function(thread, d1, d2) {
+		let x = d1.val;
+		let y = d2.val;
+		if (isNaN(x) || isNaN(y) || !isFinite(x) || y == 0) {
+			return new JDouble(NaN);
+		}
+		if (!isFinite(y)) {
+			return new JDouble(x);
+		}
+		// Round the quotient to the nearest integer, ties to even.
+		let q = x / y;
+		let n = Math.floor(q);
+		let diff = q - n;
+		if (diff > 0.5 || (diff == 0.5 && (n % 2) != 0)) {
+			n = n + 1;
+		}
+		return new JDouble(x - y * n);
+	},
+	"atan2#(DD)D": function(thread, d1, d2) { return new JDouble(Math.atan2(d1.val, d2.val)); },
+	"sinh#(D)D": function(thread, d) { return new JDouble(Math.sinh(d.val)); },
+	"cosh#(D)D": function(thread, d) { return new JDouble(Math.cosh(d.val)); },
+	"tanh#(D)D": function(thread, d) { return new JDouble(Math.tanh(d.val)); },
+	"expm1#(D)D": function(thread, d) { return new JDouble(Math.expm1(d.val)); },
+	"log1p#(D)D": function(thread, d) { return new JDouble(Math.log1p(d.val)); }
 };
 
 KLNativeImpls["java.lang.StringUTF16"] = {

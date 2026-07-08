@@ -252,7 +252,7 @@ function JTypeFromJVMArrayType(atype) {
 	case T_FLOAT:
 		return new JType(JTYPE_FLOAT);
 	case T_DOUBLE:
-		return new JTyoe(JTYPE_DOUBLE);
+		return new JType(JTYPE_DOUBLE);
 	case T_BYTE:
 		return new JType(JTYPE_BYTE);
 	case T_SHORT:

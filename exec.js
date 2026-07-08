@@ -11,6 +11,11 @@ function KLStackFrame(method) {
 	this.operandStack = [];
 	this.pendingException = null;
 	this.completionHandlers = [];
+	// When this frame was pushed by one of the invoke* instructions, this records the pc of
+	// that instruction in the invoker's frame. The invoker's own pc will have already advanced
+	// past the call, but exceptions that unwind out of this frame must be matched against the
+	// invoke instruction's own pc, or handlers whose range ends at the call will be missed.
+	this.invokerPc = null;
 }
 
 // const KLTHREAD_STATE_STOPPED = 0;
@@ -180,16 +185,19 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 			if (frame.pendingException) {
 				let exception = frame.pendingException;
 				frame.pendingException = null;
-			
-				let handlerPC = HandlerPcForException(frame.method.class, frame.pc, exception, frame.method.exceptions);
+				let searchPc = (frame.pendingExceptionPc != undefined && frame.pendingExceptionPc != null) ? frame.pendingExceptionPc : frame.pc;
+				frame.pendingExceptionPc = null;
+
+				let handlerPC = HandlerPcForException(frame.method.class, searchPc, exception, frame.method.exceptions);
 				if (handlerPC >= 0) {
 					// We can handle this one. Blow away the stack and jump to the handler.
 					frame.pc = handlerPC;
 					frame.operandStack = [exception];
 				} else if (this.stack.length > 1) {
 					// Nope. Kaboom.
-					this.popFrame(true);
+					let outgoingFrame = this.popFrame(true);
 					this.stack[0].pendingException = exception;
+					this.stack[0].pendingExceptionPc = outgoingFrame.invokerPc;
 					continue;
 				} else {
 					// Nowhere left to throw... 
@@ -615,6 +623,44 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 		frame.operandStack.push(arrayref);
 		IncrementPC(frame, 2);
 	}
+
+	this.instructionHandlers[INSTR_multianewarray] = function(frame, opcode, thread) {
+		let index = U16FromInstruction(frame);
+		let constref = frame.method.class.constantPool[index];
+		// The named class is the array class itself, so the name is in descriptor form (e.g. "[[I").
+		let arrayClassName = frame.method.class.classNameFromUtf8Constant(constref.name_index);
+		let dimensions = U8FromInstruction(frame, 3);
+		if (dimensions < 1 || arrayClassName.length < dimensions || arrayClassName[dimensions-1] != "[") {
+			debugger;
+		}
+		// The counts are on the stack with the first dimension pushed first (deepest).
+		let counts = [];
+		for (let i = 0; i < dimensions; i++) {
+			let count = frame.operandStack.pop();
+			if (!count.isa.isInt()) {
+				debugger;
+			}
+			if (count.val < 0) {
+				thread.throwException("NegativeArraySizeException");
+				return;
+			}
+			counts.unshift(count.val);
+		}
+		let createNestedArray = function(className, counts) {
+			let arrayClass = ResolveClass(className);
+			let arrayref = new JArray(arrayClass, counts[0]);
+			if (counts.length > 1) {
+				let componentClassName = className.substring(1);
+				for (let i = 0; i < counts[0]; i++) {
+					arrayref.elements[i] = createNestedArray(componentClassName, counts.slice(1));
+				}
+			}
+			return arrayref;
+		}
+		let arrayref = createNestedArray(arrayClassName, counts);
+		frame.operandStack.push(arrayref);
+		IncrementPC(frame, 4);
+	}
 	
 	this.instructionHandlers[INSTR_new] = function(frame) {
 		let index = U16FromInstruction(frame);
@@ -665,7 +711,117 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 		}
 		IncrementPC(frame, 1);
 	}
-	
+
+	this.instructionHandlers[INSTR_dup_x2] = function(frame) {
+		let value1 = frame.operandStack.pop();
+		let value2 = frame.operandStack.pop();
+		if (!value1.isa.isCategory1ComputationalType()) {
+			debugger;
+		}
+		if (value2.isa.isCategory2ComputationalType()) {
+			// Form 2: value2 is a long/double occupying both slots beneath.
+			frame.operandStack.push(value1);
+			frame.operandStack.push(value2);
+			frame.operandStack.push(value1);
+		} else {
+			let value3 = frame.operandStack.pop();
+			if (!value3.isa.isCategory1ComputationalType()) {
+				debugger;
+			}
+			frame.operandStack.push(value1);
+			frame.operandStack.push(value3);
+			frame.operandStack.push(value2);
+			frame.operandStack.push(value1);
+		}
+		IncrementPC(frame, 1);
+	}
+
+	this.instructionHandlers[INSTR_dup2_x1] = function(frame) {
+		let value1 = frame.operandStack.pop();
+		let value2 = frame.operandStack.pop();
+		if (!value2.isa.isCategory1ComputationalType()) {
+			debugger;
+		}
+		if (value1.isa.isCategory2ComputationalType()) {
+			// Form 2: duplicate the long/double beneath the single value.
+			frame.operandStack.push(value1);
+			frame.operandStack.push(value2);
+			frame.operandStack.push(value1);
+		} else {
+			let value3 = frame.operandStack.pop();
+			if (!value3.isa.isCategory1ComputationalType()) {
+				debugger;
+			}
+			frame.operandStack.push(value2);
+			frame.operandStack.push(value1);
+			frame.operandStack.push(value3);
+			frame.operandStack.push(value2);
+			frame.operandStack.push(value1);
+		}
+		IncrementPC(frame, 1);
+	}
+
+	this.instructionHandlers[INSTR_dup2_x2] = function(frame) {
+		let value1 = frame.operandStack.pop();
+		let value2 = frame.operandStack.pop();
+		if (value1.isa.isCategory2ComputationalType()) {
+			if (value2.isa.isCategory2ComputationalType()) {
+				// Form 4: long/double over long/double.
+				frame.operandStack.push(value1);
+				frame.operandStack.push(value2);
+				frame.operandStack.push(value1);
+			} else {
+				// Form 2: long/double over two category 1 values.
+				let value3 = frame.operandStack.pop();
+				if (!value3.isa.isCategory1ComputationalType()) {
+					debugger;
+				}
+				frame.operandStack.push(value1);
+				frame.operandStack.push(value3);
+				frame.operandStack.push(value2);
+				frame.operandStack.push(value1);
+			}
+		} else {
+			let value3 = frame.operandStack.pop();
+			if (value3.isa.isCategory2ComputationalType()) {
+				// Form 3: two category 1 values over a long/double.
+				frame.operandStack.push(value2);
+				frame.operandStack.push(value1);
+				frame.operandStack.push(value3);
+				frame.operandStack.push(value2);
+				frame.operandStack.push(value1);
+			} else {
+				// Form 1: two category 1 values over two more.
+				let value4 = frame.operandStack.pop();
+				if (!value4.isa.isCategory1ComputationalType()) {
+					debugger;
+				}
+				frame.operandStack.push(value2);
+				frame.operandStack.push(value1);
+				frame.operandStack.push(value4);
+				frame.operandStack.push(value3);
+				frame.operandStack.push(value2);
+				frame.operandStack.push(value1);
+			}
+		}
+		IncrementPC(frame, 1);
+	}
+
+	this.instructionHandlers[INSTR_swap] = function(frame) {
+		let value1 = frame.operandStack.pop();
+		let value2 = frame.operandStack.pop();
+		if (!value1.isa.isCategory1ComputationalType() || !value2.isa.isCategory1ComputationalType()) {
+			debugger;
+		}
+		frame.operandStack.push(value1);
+		frame.operandStack.push(value2);
+		IncrementPC(frame, 1);
+	}
+
+	this.instructionHandlers[INSTR_nop] = function(frame) {
+		IncrementPC(frame, 1);
+	}
+
 	function PrepareArgumentsByRemovingFromStackForMethod(stack, method) {
 		let args = [];
 		let narg = method.descriptor.argumentCount();
@@ -707,10 +863,43 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 		}
 		let childFrame = new KLStackFrame(method);		
 		childFrame.localVariables = args;
+		childFrame.invokerPc = frame.pc;
 		IncrementPC(frame, 3);
 		thread.pushFrame(childFrame);
 	}
 	
+	this.instructionHandlers[INSTR_invokedynamic] = function(frame, opcode, thread) {
+		let index = U16FromInstruction(frame);
+		let klclass = frame.method.class;
+		// Call sites link once and the linked method is reused thereafter.
+		if (!klclass.dynamicCallSites) {
+			klclass.dynamicCallSites = {};
+		}
+		let method = klclass.dynamicCallSites[index];
+		if (!method) {
+			let indyInfo = klclass.constantPool[index];
+			if (!indyInfo || indyInfo.tag != CONSTANT_InvokeDynamic) {
+				debugger;
+			}
+			method = KLResolveStringConcatCallSite(klclass, indyInfo);
+			if (!method) {
+				// String concatenation is the only bootstrap we know how to link.
+				thread.throwException("java.lang.BootstrapMethodError", "Unsupported invokedynamic call site (only string concatenation is supported)");
+				return;
+			}
+			klclass.dynamicCallSites[index] = method;
+		}
+		let args = PrepareArgumentsByRemovingFromStackForMethod(frame.operandStack, method);
+		if (args == null) {
+			debugger;
+		}
+		let childFrame = new KLStackFrame(method);
+		childFrame.localVariables = args;
+		childFrame.invokerPc = frame.pc;
+		IncrementPC(frame, 5);
+		thread.pushFrame(childFrame);
+	}
+
 	this.instructionHandlers[INSTR_invokevirtual] = function(frame, opcode, thread) {
 		let index = U16FromInstruction(frame);
 		let methodRef = frame.method.class.methodReferenceFromIndex(index);
@@ -754,6 +943,7 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 		
 		let childFrame = new KLStackFrame(method);		
 		childFrame.localVariables = args;
+		childFrame.invokerPc = frame.pc;
 		IncrementPC(frame, 3);
 		thread.pushFrame(childFrame);
 	}
@@ -812,6 +1002,7 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 		
 		let childFrame = new KLStackFrame(method);		
 		childFrame.localVariables = args;
+		childFrame.invokerPc = frame.pc;
 		IncrementPC(frame, 3);
 		thread.pushFrame(childFrame);
 	}
@@ -870,6 +1061,7 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 		args.unshift(objectref);
 		let childFrame = new KLStackFrame(method);		
 		childFrame.localVariables = args;
+		childFrame.invokerPc = frame.pc;
 		IncrementPC(frame, 5);
 		thread.pushFrame(childFrame);
 	}
@@ -1005,6 +1197,20 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 	this.instructionHandlers[INSTR_fload_1] = instr_fload_n;
 	this.instructionHandlers[INSTR_fload_2] = instr_fload_n;
 	this.instructionHandlers[INSTR_fload_3] = instr_fload_n;
+
+	const instr_dload_n = function(frame, opcode) {
+		let n = opcode - INSTR_dload_0;
+		let value = frame.localVariables[n];
+		if (!value.isa.isDouble()) {
+			debugger;
+		}
+		frame.operandStack.push(value);
+		IncrementPC(frame, 1);
+	}
+	this.instructionHandlers[INSTR_dload_0] = instr_dload_n;
+	this.instructionHandlers[INSTR_dload_1] = instr_dload_n;
+	this.instructionHandlers[INSTR_dload_2] = instr_dload_n;
+	this.instructionHandlers[INSTR_dload_3] = instr_dload_n;
 	
 	this.instructionHandlers[INSTR_arraylength] = function(frame, opcode, thread) {
 		let arrayref = frame.operandStack.pop();
@@ -1158,11 +1364,11 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 		if (!value1.isa.isInt() || !value2.isa.isInt()) {
 			debugger;
 		}
-		let result = new JInt(value1.val - value2.val);
+		let result = new JInt((value1.val - value2.val) | 0);
 		frame.operandStack.push(result);
 		IncrementPC(frame, 1);
 	}
-	
+
 	const instr_astore_n = function(frame, opcode) {
 		let n = opcode - INSTR_astore_0;
 		let objectref = frame.operandStack.pop();
@@ -1205,6 +1411,11 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 	
 	this.instructionHandlers[INSTR_goto] = function(frame) {
 		let offset = S16FromInstruction(frame);
+		IncrementPC(frame, offset);
+	}
+
+	this.instructionHandlers[INSTR_goto_w] = function(frame) {
+		let offset = S32FromInstruction(frame, 1);
 		IncrementPC(frame, offset);
 	}
 		
@@ -1257,7 +1468,7 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 		if (!value.isa.isInt()) {
 			debugger;
 		}
-		let intVal = value.val + cnst;
+		let intVal = (value.val + cnst) | 0;
 		frame.localVariables[index] = new JInt(intVal);
 		IncrementPC(frame, 3);
 	}
@@ -1534,7 +1745,32 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 		let doubleVal = value.val
 		let result = new JDouble(doubleVal);
 		frame.operandStack.push(result);
-		IncrementPC(frame, 1);		
+		IncrementPC(frame, 1);
+	}
+
+	this.instructionHandlers[INSTR_d2f] = function(frame) {
+		let value = frame.operandStack.pop();
+		if (!value.isa.isDouble()) {
+			debugger;
+		}
+		let result = new JFloat(Math.fround(value.val));
+		frame.operandStack.push(result);
+		IncrementPC(frame, 1);
+	}
+
+	this.instructionHandlers[INSTR_i2s] = function(frame) {
+		let value = frame.operandStack.pop();
+		if (!value.isa.isInt()) {
+			debugger;
+		}
+		let intResult = value.val & 0x0000FFFF;
+		if ((intResult & 0x00008000) > 0) {
+			// sign extend to int size
+			intResult = intResult | 0xFFFF0000;
+		}
+		let result = new JInt(intResult);
+		frame.operandStack.push(result);
+		IncrementPC(frame, 1);
 	}
 	
 	const instr_int_astore = function(frame, opcode, thread) {
@@ -1602,7 +1838,35 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 		arrayref.elements[indexVal] = value;
 		IncrementPC(frame, 1);
 	}
-	
+
+	const instr_lfd_astore = function(frame, opcode, thread) {
+		let value = frame.operandStack.pop();
+		let index = frame.operandStack.pop();
+		let arrayref = frame.operandStack.pop();
+		if (arrayref.isa.isNull()) {
+			thread.throwException("java.lang.NullPointerException");
+			return;
+		}
+		if (!index.isa.isInt() || !arrayref.isa.isArray()) {
+			debugger;
+		}
+		if ((opcode == INSTR_lastore && !(value.isa.isLong() && arrayref.containsType.isLong())) ||
+			(opcode == INSTR_fastore && !(value.isa.isFloat() && arrayref.containsType.isFloat())) ||
+			(opcode == INSTR_dastore && !(value.isa.isDouble() && arrayref.containsType.isDouble()))) {
+			debugger;
+		}
+		let indexVal = index.val;
+		if (indexVal < 0 || indexVal >= arrayref.count) {
+			thread.throwException("java.lang.ArrayIndexOutOfBoundsException");
+			return;
+		}
+		arrayref.elements[indexVal] = value;
+		IncrementPC(frame, 1);
+	}
+	this.instructionHandlers[INSTR_lastore] = instr_lfd_astore;
+	this.instructionHandlers[INSTR_fastore] = instr_lfd_astore;
+	this.instructionHandlers[INSTR_dastore] = instr_lfd_astore;
+
 	this.instructionHandlers[INSTR_pop] = function(frame) {
 		let value = frame.operandStack.pop();
 		if (!value.isa.isCategory1ComputationalType()) {
@@ -1628,11 +1892,11 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 			debugger;
 		}				
 		if (value2.val == 0) {
-			thread.throwException("java.lang.ArithmeticException");
+			thread.throwException("java.lang.ArithmeticException", "/ by zero");
 			return;
 		}
 		let div = value1.val / value2.val;
-		let intResult = Math.trunc(div);
+		let intResult = Math.trunc(div) | 0;
 		let result = new JInt(intResult);
 		frame.operandStack.push(result);
 		IncrementPC(frame, 1);
@@ -1644,8 +1908,7 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 		if (!value1.isa.isInt() || !value2.isa.isInt()) {
 			debugger;
 		}				
-		// XXX This must be constrained to the 32-bit value range and overflow correctly.
-		let intResult = value1.val + value2.val;
+		let intResult = (value1.val + value2.val) | 0;
 		let result = new JInt(intResult);
 		frame.operandStack.push(result);
 		IncrementPC(frame, 1);
@@ -1657,7 +1920,7 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 		if (!value1.isa.isInt() || !value2.isa.isInt()) {
 			debugger;
 		}				
-		let intResult = (value1.val * value2.val) & 0xFFFFFFFF;
+		let intResult = Math.imul(value1.val, value2.val);
 		let result = new JInt(intResult);
 		frame.operandStack.push(result);
 		IncrementPC(frame, 1);
@@ -1672,7 +1935,7 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 		let intVal1 = value1.val;				
 		let intVal2 = value2.val;				
 		if (intVal2 == 0) {
-			thread.throwException("java.lang.ArithmeticException");
+			thread.throwException("java.lang.ArithmeticException", "/ by zero");
 			return;
 		}
 		let intResult = intVal1 - (Math.trunc(intVal1 / intVal2)) * intVal2;
@@ -1686,7 +1949,7 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 		if (!value.isa.isInt()) {
 			debugger;
 		}
-		let intResult = ((~value.val) + 1) & 0xFFFFFFFF;
+		let intResult = ((~value.val) + 1) | 0;
 		let result = new JInt(intResult);
 		frame.operandStack.push(result);
 		IncrementPC(frame, 1);
@@ -1698,7 +1961,7 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 		if (!value1.isa.isFloat() || !value2.isa.isFloat()) {
 			debugger;
 		}				
-		let floatResult = value1.val + value2.val;
+		let floatResult = Math.fround(value1.val + value2.val);
 		let result = new JFloat(floatResult);
 		frame.operandStack.push(result);
 		IncrementPC(frame, 1);
@@ -1710,7 +1973,7 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 		if (!value1.isa.isFloat() || !value2.isa.isFloat()) {
 			debugger;
 		}				
-		let floatResult = value1.val * value2.val;
+		let floatResult = Math.fround(value1.val * value2.val);
 		let result = new JFloat(floatResult);
 		frame.operandStack.push(result);
 		IncrementPC(frame, 1);
@@ -1722,7 +1985,7 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 		if (!value1.isa.isFloat() || !value2.isa.isFloat()) {
 			debugger;
 		}				
-		let floatResult = value1.val / value2.val;
+		let floatResult = Math.fround(value1.val / value2.val);
 		let result = new JFloat(floatResult);
 		frame.operandStack.push(result);
 		IncrementPC(frame, 1);
@@ -1733,8 +1996,8 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 		let value1 = frame.operandStack.pop();
 		if (!value1.isa.isDouble() || !value2.isa.isDouble()) {
 			debugger;
-		}				
-		let doubleResult = value1.val / value2.val;
+		}
+		let doubleResult = value1.val + value2.val;
 		let result = new JDouble(doubleResult);
 		frame.operandStack.push(result);
 		IncrementPC(frame, 1);
@@ -1751,7 +2014,115 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 		frame.operandStack.push(result);
 		IncrementPC(frame, 1);
 	}
-	
+
+	this.instructionHandlers[INSTR_dsub] = function(frame) {
+		let value2 = frame.operandStack.pop();
+		let value1 = frame.operandStack.pop();
+		if (!value1.isa.isDouble() || !value2.isa.isDouble()) {
+			debugger;
+		}
+		let doubleResult = value1.val - value2.val;
+		let result = new JDouble(doubleResult);
+		frame.operandStack.push(result);
+		IncrementPC(frame, 1);
+	}
+
+	this.instructionHandlers[INSTR_ddiv] = function(frame) {
+		let value2 = frame.operandStack.pop();
+		let value1 = frame.operandStack.pop();
+		if (!value1.isa.isDouble() || !value2.isa.isDouble()) {
+			debugger;
+		}
+		// IEEE754 division handles all the zero/infinity/NaN cases, no exceptions here.
+		let doubleResult = value1.val / value2.val;
+		let result = new JDouble(doubleResult);
+		frame.operandStack.push(result);
+		IncrementPC(frame, 1);
+	}
+
+	this.instructionHandlers[INSTR_drem] = function(frame) {
+		let value2 = frame.operandStack.pop();
+		let value1 = frame.operandStack.pop();
+		if (!value1.isa.isDouble() || !value2.isa.isDouble()) {
+			debugger;
+		}
+		// The JS % operator matches the JVM drem semantics (result sign follows the dividend).
+		let doubleResult = value1.val % value2.val;
+		let result = new JDouble(doubleResult);
+		frame.operandStack.push(result);
+		IncrementPC(frame, 1);
+	}
+
+	this.instructionHandlers[INSTR_dneg] = function(frame) {
+		let value = frame.operandStack.pop();
+		if (!value.isa.isDouble()) {
+			debugger;
+		}
+		let result = new JDouble(-value.val);
+		frame.operandStack.push(result);
+		IncrementPC(frame, 1);
+	}
+
+	this.instructionHandlers[INSTR_fsub] = function(frame) {
+		let value2 = frame.operandStack.pop();
+		let value1 = frame.operandStack.pop();
+		if (!value1.isa.isFloat() || !value2.isa.isFloat()) {
+			debugger;
+		}
+		let floatResult = Math.fround(value1.val - value2.val);
+		let result = new JFloat(floatResult);
+		frame.operandStack.push(result);
+		IncrementPC(frame, 1);
+	}
+
+	this.instructionHandlers[INSTR_frem] = function(frame) {
+		let value2 = frame.operandStack.pop();
+		let value1 = frame.operandStack.pop();
+		if (!value1.isa.isFloat() || !value2.isa.isFloat()) {
+			debugger;
+		}
+		let floatResult = Math.fround(value1.val % value2.val);
+		let result = new JFloat(floatResult);
+		frame.operandStack.push(result);
+		IncrementPC(frame, 1);
+	}
+
+	this.instructionHandlers[INSTR_fneg] = function(frame) {
+		let value = frame.operandStack.pop();
+		if (!value.isa.isFloat()) {
+			debugger;
+		}
+		let result = new JFloat(-value.val);
+		frame.operandStack.push(result);
+		IncrementPC(frame, 1);
+	}
+
+	const instr_dcmp_op = function(frame, opcode) {
+		let value2 = frame.operandStack.pop();
+		let value1 = frame.operandStack.pop();
+		if (!value1.isa.isDouble() || !value2.isa.isDouble()) {
+			debugger;
+		}
+		let doubleVal1 = value1.val;
+		let doubleVal2 = value2.val;
+		if (value1.isNaN() || value2.isNaN()) {
+			if (opcode == INSTR_dcmpl) {
+				frame.operandStack.push(new JInt(-1));
+			} else {
+				frame.operandStack.push(new JInt(1));
+			}
+		} else if (doubleVal1 > doubleVal2) {
+			frame.operandStack.push(new JInt(1));
+		} else if (doubleVal1 == doubleVal2) {
+			frame.operandStack.push(new JInt(0));
+		} else if (doubleVal1 < doubleVal2) {
+			frame.operandStack.push(new JInt(-1));
+		}
+		IncrementPC(frame, 1);
+	}
+	this.instructionHandlers[INSTR_dcmpg] = instr_dcmp_op;
+	this.instructionHandlers[INSTR_dcmpl] = instr_dcmp_op;
+
 	const instr_istore_n = function(frame, opcode) {
 		let index = opcode - INSTR_istore_0;
 		let value = frame.operandStack.pop();
@@ -1780,6 +2151,35 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 	this.instructionHandlers[INSTR_lstore_1] = instr_lstore_n;
 	this.instructionHandlers[INSTR_lstore_2] = instr_lstore_n;
 	this.instructionHandlers[INSTR_lstore_3] = instr_lstore_n;
+
+	const instr_fstore_n = function(frame, opcode) {
+		let index = opcode - INSTR_fstore_0;
+		let value = frame.operandStack.pop();
+		if (!value.isa.isFloat()) {
+			debugger;
+		}
+		frame.localVariables[index] = value;
+		IncrementPC(frame, 1);
+	}
+	this.instructionHandlers[INSTR_fstore_0] = instr_fstore_n;
+	this.instructionHandlers[INSTR_fstore_1] = instr_fstore_n;
+	this.instructionHandlers[INSTR_fstore_2] = instr_fstore_n;
+	this.instructionHandlers[INSTR_fstore_3] = instr_fstore_n;
+
+	const instr_dstore_n = function(frame, opcode) {
+		let index = opcode - INSTR_dstore_0;
+		let value = frame.operandStack.pop();
+		if (!value.isa.isDouble()) {
+			debugger;
+		}
+		frame.localVariables[index] = value;
+		frame.localVariables[index+1] = value;
+		IncrementPC(frame, 1);
+	}
+	this.instructionHandlers[INSTR_dstore_0] = instr_dstore_n;
+	this.instructionHandlers[INSTR_dstore_1] = instr_dstore_n;
+	this.instructionHandlers[INSTR_dstore_2] = instr_dstore_n;
+	this.instructionHandlers[INSTR_dstore_3] = instr_dstore_n;
 
 	this.instructionHandlers[INSTR_ixor] = function(frame) {
 		let value2 = frame.operandStack.pop();
@@ -2026,13 +2426,56 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 		frame.operandStack.push(result);
 		IncrementPC(frame, 1);
 	}
-	
+
+	this.instructionHandlers[INSTR_ldiv] = function(frame, opcode, thread) {
+		let value2 = frame.operandStack.pop();
+		let value1 = frame.operandStack.pop();
+		if (!value1.isa.isLong() || !value2.isa.isLong()) {
+			debugger;
+		}
+		if (value2.val.isZero()) {
+			thread.throwException("java.lang.ArithmeticException", "/ by zero");
+			return;
+		}
+		let longResult = KLInt64DivideWithRemainder(value1.val, value2.val).quotient;
+		let result = new JLong(longResult);
+		frame.operandStack.push(result);
+		IncrementPC(frame, 1);
+	}
+
+	this.instructionHandlers[INSTR_lrem] = function(frame, opcode, thread) {
+		let value2 = frame.operandStack.pop();
+		let value1 = frame.operandStack.pop();
+		if (!value1.isa.isLong() || !value2.isa.isLong()) {
+			debugger;
+		}
+		if (value2.val.isZero()) {
+			thread.throwException("java.lang.ArithmeticException", "/ by zero");
+			return;
+		}
+		let longResult = KLInt64DivideWithRemainder(value1.val, value2.val).remainder;
+		let result = new JLong(longResult);
+		frame.operandStack.push(result);
+		IncrementPC(frame, 1);
+	}
+
+	this.instructionHandlers[INSTR_lneg] = function(frame) {
+		let value = frame.operandStack.pop();
+		if (!value.isa.isLong()) {
+			debugger;
+		}
+		let result = new JLong(KLInt64Negated(value.val));
+		frame.operandStack.push(result);
+		IncrementPC(frame, 1);
+	}
+
 	this.instructionHandlers[INSTR_l2i] = function(frame) {
 		let value = frame.operandStack.pop();
 		if (!value.isa.isLong()) {
 			debugger;
 		}
-		let lowWord = value.val.lowWord();
+		// The low word comes back unsigned; the int result is its signed reinterpretation.
+		let lowWord = value.val.lowWord() | 0;
 		let result = new JInt(lowWord);
 		frame.operandStack.push(result);
 		IncrementPC(frame, 1);
@@ -2076,7 +2519,19 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 		frame.operandStack.push(result);
 		IncrementPC(frame, 1);
 	}
-	
+
+	this.instructionHandlers[INSTR_lxor] = function(frame) {
+		let value2 = frame.operandStack.pop();
+		let value1 = frame.operandStack.pop();
+		if (!value1.isa.isLong() || !value2.isa.isLong()) {
+			debugger;
+		}
+		let longResult = KLInt64BitwiseXor(value1.val, value2.val);
+		let result = new JLong(longResult);
+		frame.operandStack.push(result);
+		IncrementPC(frame, 1);
+	}
+
 	this.instructionHandlers[INSTR_monitorenter] = function(frame) {
 		let objectref = frame.operandStack.pop();
 		if (!objectref.isa.isReferenceType()) {
@@ -2148,7 +2603,7 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 	
 	this.instructionHandlers[INSTR_jsr] = function(frame) {
 		let offset = S16FromInstruction(frame);
-		let address = new JReturnAddress(frame.pc + 3);
+		let address = new JReturnAddr(frame.pc + 3);
 		frame.operandStack.push(address);
 		IncrementPC(frame, offset);
 	}
@@ -2160,5 +2615,84 @@ function KLThreadContext(bootstrapMethod, bootstrapArgs) {
 			debugger;
 		}
 		frame.pc = address.val;
+	}
+
+	this.instructionHandlers[INSTR_jsr_w] = function(frame) {
+		let offset = S32FromInstruction(frame, 1);
+		let address = new JReturnAddr(frame.pc + 5);
+		frame.operandStack.push(address);
+		IncrementPC(frame, offset);
+	}
+
+	this.instructionHandlers[INSTR_wide] = function(frame, opcode, thread) {
+		let widenedOpcode = U8FromInstruction(frame, 1);
+		let code = frame.method.code;
+		let index = (((code[frame.pc + 2] & 0xFF) << 8) | (code[frame.pc + 3] & 0xFF)) >>> 0;
+		switch (widenedOpcode) {
+		case INSTR_iinc:
+			{
+				let high = code[frame.pc + 4];
+				let low = code[frame.pc + 5];
+				let x = (((high & 0xFF) << 8) | (low & 0xFF));
+				let cnst = (high & 0x80) ? (0xFFFF0000 | x) : x;
+				let value = frame.localVariables[index];
+				if (!value.isa.isInt()) {
+					debugger;
+				}
+				frame.localVariables[index] = new JInt((value.val + cnst) | 0);
+				IncrementPC(frame, 6);
+				break;
+			}
+		case INSTR_iload:
+		case INSTR_lload:
+		case INSTR_fload:
+		case INSTR_dload:
+		case INSTR_aload:
+			{
+				let value = frame.localVariables[index];
+				if ((widenedOpcode == INSTR_iload && !value.isa.isInt()) ||
+					(widenedOpcode == INSTR_lload && !value.isa.isLong()) ||
+					(widenedOpcode == INSTR_fload && !value.isa.isFloat()) ||
+					(widenedOpcode == INSTR_dload && !value.isa.isDouble()) ||
+					(widenedOpcode == INSTR_aload && !value.isa.isReferenceType())) {
+					debugger;
+				}
+				frame.operandStack.push(value);
+				IncrementPC(frame, 4);
+				break;
+			}
+		case INSTR_istore:
+		case INSTR_lstore:
+		case INSTR_fstore:
+		case INSTR_dstore:
+		case INSTR_astore:
+			{
+				let value = frame.operandStack.pop();
+				if ((widenedOpcode == INSTR_istore && !value.isa.isInt()) ||
+					(widenedOpcode == INSTR_lstore && !value.isa.isLong()) ||
+					(widenedOpcode == INSTR_fstore && !value.isa.isFloat()) ||
+					(widenedOpcode == INSTR_dstore && !value.isa.isDouble()) ||
+					(widenedOpcode == INSTR_astore && !(value.isa.isReferenceType() || value.isa.isReturnAddress()))) {
+					debugger;
+				}
+				frame.localVariables[index] = value;
+				if (widenedOpcode == INSTR_lstore || widenedOpcode == INSTR_dstore) {
+					frame.localVariables[index+1] = value;
+				}
+				IncrementPC(frame, 4);
+				break;
+			}
+		case INSTR_ret:
+			{
+				let address = frame.localVariables[index];
+				if (!address || !address.isa.isReturnAddress()) {
+					debugger;
+				}
+				frame.pc = address.val;
+				break;
+			}
+		default:
+			debugger;
+		}
 	}
 }

@@ -23,6 +23,7 @@ const CONSTANT_NameAndType = 12;
 const CONSTANT_Utf8	= 1;
 const CONSTANT_MethodHandle	= 15;
 const CONSTANT_MethodType = 16;
+const CONSTANT_Dynamic = 17;
 const CONSTANT_InvokeDynamic = 18;
 
 //
