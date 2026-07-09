@@ -68,6 +68,7 @@ function KLInt64(bytes) {
 					t = t >>> 1;
 					count++;
 				}
+				break;
 			}
 		}
 		return count;
@@ -239,4 +240,56 @@ function KLInt64BitwiseOr(int1, int2) {
 		output[i] = byte;
 	}
 	return new KLInt64(output);
+}
+
+function KLInt64BitwiseXor(int1, int2) {
+	let output = [];
+	for (let i = 0; i < 8; i++) {
+		let byte = int1.storage[i] ^ int2.storage[i];
+		output[i] = byte;
+	}
+	return new KLInt64(output);
+}
+
+function KLInt64UnsignedCompare(int1, int2) {
+	// Returns -1, 0, or 1, comparing the two values as unsigned quantities.
+	for (let i = 0; i < 8; i++) {
+		if (int1.storage[i] != int2.storage[i]) {
+			return int1.storage[i] < int2.storage[i] ? -1 : 1;
+		}
+	}
+	return 0;
+}
+
+function KLInt64UnsignedDivideWithRemainder(dividend, divisor) {
+	// Classic bitwise long division over the unsigned 64-bit range.
+	let quotient = KLInt64Zero;
+	let remainder = KLInt64Zero;
+	for (let bit = 63; bit >= 0; bit--) {
+		remainder = KLInt64LogicalShiftLeft(remainder, 1);
+		let byteIndex = Math.trunc((63 - bit) / 8);
+		let bitInByte = bit % 8;
+		if ((dividend.storage[byteIndex] >> bitInByte) & 0x1) {
+			remainder = KLInt64BitwiseOr(remainder, KLInt64One);
+		}
+		if (KLInt64UnsignedCompare(remainder, divisor) >= 0) {
+			remainder = KLInt64Subtract(remainder, divisor);
+			quotient = KLInt64BitwiseOr(quotient, KLInt64LogicalShiftLeft(KLInt64One, bit));
+		}
+	}
+	return { "quotient": quotient, "remainder": remainder };
+}
+
+function KLInt64DivideWithRemainder(int1, int2) {
+	// Signed division truncating toward zero. The caller is responsible for rejecting a zero
+	// divisor. MIN_VALUE / -1 falls out correctly: the magnitudes divide to MIN_VALUE's own
+	// magnitude and re-negation wraps back to MIN_VALUE, which is what the JVM spec requires.
+	let negative1 = int1.isNegative();
+	let negative2 = int2.isNegative();
+	let magnitude1 = negative1 ? KLInt64Negated(int1) : int1;
+	let magnitude2 = negative2 ? KLInt64Negated(int2) : int2;
+	let result = KLInt64UnsignedDivideWithRemainder(magnitude1, magnitude2);
+	let quotient = (negative1 != negative2) ? KLInt64Negated(result.quotient) : result.quotient;
+	let remainder = negative1 ? KLInt64Negated(result.remainder) : result.remainder;
+	return { "quotient": quotient, "remainder": remainder };
 }

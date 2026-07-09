@@ -140,6 +140,7 @@ function KLClassLoader(classFileHexStringOrBytes) {
 					info["descriptor_index"] = readU2();
 					break;
 				} 
+			case CONSTANT_Dynamic:
 			case CONSTANT_InvokeDynamic:
 				{
 					info["bootstrap_method_attr_index"] = readU2();

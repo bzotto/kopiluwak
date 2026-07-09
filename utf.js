@@ -29,6 +29,26 @@ function KLUTF16ArrayFromString(str) {
 	return bytes;
 }
 
+// Produces the JVM's "modified UTF-8" encoding used in class file constant pools: each UTF-16
+// code unit is encoded independently (including surrogate halves), and NUL takes the two-byte form.
+function KLUTF8ArrayFromString(str) {
+	let bytes = [];
+	for (let i = 0; i < str.length; i++) {
+		let ch = str.charCodeAt(i);
+		if (ch >= 0x01 && ch <= 0x7F) {
+			bytes.push(ch);
+		} else if (ch <= 0x7FF) {
+			bytes.push(0xC0 | ((ch >> 6) & 0x1F));
+			bytes.push(0x80 | (ch & 0x3F));
+		} else {
+			bytes.push(0xE0 | ((ch >> 12) & 0x0F));
+			bytes.push(0x80 | ((ch >> 6) & 0x3F));
+			bytes.push(0x80 | (ch & 0x3F));
+		}
+	}
+	return bytes;
+}
+
 // This routine is by Rogue Amoeba, from this blog post:
 // https://weblog.rogueamoeba.com/2017/02/27/javascript-correctly-converting-a-byte-array-to-a-utf-8-string/
 function RAStringFromUTF8Array(data)
